@@ -1,0 +1,473 @@
+<?php
+ob_start();
+include "../session_kontrol.php";
+include "../baglan.php";
+require_once "../lib/fonksiyonlar.php";
+require_once "../lib/excel_export.php";
+
+// AJAX cari ara
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'cari_ara') {
+    ob_end_clean();
+    header('Content-Type: application/json; charset=utf-8');
+    $q = '%'.trim($_GET['q'] ?? '').'%';
+    $stmt = $conn->prepare("SELECT id,cari_kodu,cari_adi FROM tb_cariler WHERE firma_id=? AND sil_mi=0 AND (cari_adi LIKE ? OR cari_kodu LIKE ?) ORDER BY cari_adi LIMIT 100");
+    $stmt->bind_param("iss",$FIRMA_ID,$q,$q); $stmt->execute();
+    echo json_encode($stmt->get_result()->fetch_all(MYSQLI_ASSOC)); exit;
+}
+
+// AJAX banka ara
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'banka_ara') {
+    ob_end_clean();
+    header('Content-Type: application/json; charset=utf-8');
+    $q = '%'.trim($_GET['q'] ?? '').'%';
+    $stmt = $conn->prepare("SELECT id,banka_kodu,banka_adi FROM tb_bankalar WHERE firma_id=? AND sil_mi=0 AND aktif_mi=1 AND (banka_adi LIKE ? OR banka_kodu LIKE ?) ORDER BY banka_adi");
+    $stmt->bind_param("iss",$FIRMA_ID,$q,$q); $stmt->execute();
+    echo json_encode($stmt->get_result()->fetch_all(MYSQLI_ASSOC)); exit;
+}
+
+// Filtreler
+$banka_id   = intval($_GET['banka_id']   ?? 0);
+$tarih_bas  = $_GET['tarih_bas']  ?? date('Y-m-01');
+$tarih_bit  = $_GET['tarih_bit']  ?? date('Y-m-d');
+$islem_tipi = $_GET['islem_tipi'] ?? '';
+$cari_id    = intval($_GET['cari_id'] ?? 0);
+
+// Banka bilgisi
+$banka = null;
+if ($banka_id) {
+    $s = $conn->prepare("SELECT * FROM tb_bankalar WHERE id=? AND firma_id=? LIMIT 1");
+    $s->bind_param("ii",$banka_id,$FIRMA_ID); $s->execute();
+    $banka = $s->get_result()->fetch_assoc();
+}
+
+// Cari doğrula
+if ($cari_id) {
+    $chk = $conn->prepare("SELECT id FROM tb_cariler WHERE id=? AND firma_id=? AND sil_mi=0 LIMIT 1");
+    $chk->bind_param("ii",$cari_id,$FIRMA_ID); $chk->execute();
+    if (!$chk->get_result()->fetch_assoc()) $cari_id = 0;
+}
+
+// Hareketler
+$hareketler = [];
+$devir = 0;
+
+if ($banka_id) {
+    // Devir
+    $sd = $conn->prepare("SELECT COALESCE(b.acilis_bakiye,0)+COALESCE(SUM(bh.giris),0)-COALESCE(SUM(bh.cikis),0) as bak
+        FROM tb_bankalar b LEFT JOIN tb_banka_hareketler bh ON bh.banka_id=b.id AND bh.tarih < ? AND bh.firma_id=?
+        WHERE b.id=? AND b.firma_id=?");
+    $sd->bind_param("siii",$tarih_bas,$FIRMA_ID,$banka_id,$FIRMA_ID); $sd->execute();
+    $devir = floatval($sd->get_result()->fetch_assoc()['bak']);
+
+    // WHERE
+    $where = "WHERE bh.banka_id=? AND bh.firma_id=? AND bh.tarih BETWEEN ? AND ?";
+    $params = [$banka_id,$FIRMA_ID,$tarih_bas,$tarih_bit];
+    $types  = "iiss";
+    if ($islem_tipi) { $where .= " AND bh.islem_tipi=?"; $params[]=$islem_tipi; $types.="s"; }
+    if ($cari_id)    { $where .= " AND bh.cari_id=?";    $params[]=$cari_id;    $types.="i"; }
+
+    $sh = $conn->prepare("
+        SELECT bh.id, bh.tx_id, bh.sistem_evrak_no, bh.fatura_no,
+               bh.islem_tipi, bh.islem_tipi_id, bh.tarih,
+               bh.giris, bh.cikis, bh.bakiye, bh.aciklama, bh.ozel_kod,
+               c.cari_kodu, c.cari_adi,
+               bit.islem_adi as islem_tip_adi
+        FROM tb_banka_hareketler bh
+        LEFT JOIN tb_cariler c ON bh.cari_id=c.id
+        LEFT JOIN tb_banka_islem_tipleri bit ON bh.islem_tipi_id=bit.id
+        $where
+        ORDER BY bh.tarih ASC, bh.id ASC
+    ");
+    $sh->bind_param($types,...$params); $sh->execute();
+    $hareketler = $sh->get_result()->fetch_all(MYSQLI_ASSOC);
+}
+
+// Yürüyen bakiye
+$bakiye = $devir;
+foreach($hareketler as &$h) {
+    $bakiye += floatval($h['giris']) - floatval($h['cikis']);
+    $h['bakiye'] = $bakiye;
+}
+unset($h);
+
+// Toplamlar
+$top_giris  = array_sum(array_column($hareketler,'giris'));
+$top_cikis  = array_sum(array_column($hareketler,'cikis'));
+$son_bakiye = $devir + $top_giris - $top_cikis;
+
+$tip_ad = ['TAH'=>'Tahsilat','TED'=>'Tediye','VIR'=>'Virman','EFT'=>'EFT','HAV'=>'Havale','GDR'=>'Gider'];
+
+// EXCEL
+if (isset($_GET['export']) && $banka_id) {
+    ob_end_clean();
+    $bas = ['Tarih','Evrak No','Fatura No','İşlem','İşlem Tipi','Cari','Açıklama','Gider Kodu','Giriş','Çıkış','Bakiye'];
+    $veri = [];
+    if ($devir != 0) {
+        $veri[] = [date('d.m.Y',strtotime($tarih_bas)),'','','Devir','','','',
+            $devir>0?paraGoster($devir):'', $devir<0?paraGoster(abs($devir)):'', paraGoster($devir)];
+    }
+    foreach($hareketler as $h) {
+        $veri[] = [
+            date('d.m.Y',strtotime($h['tarih'])),
+            $h['sistem_evrak_no'],
+            $h['fatura_no']??'',
+            $tip_ad[$h['islem_tipi']]??$h['islem_tipi'],
+            $h['islem_tip_adi']??'',
+            $h['cari_adi'] ? ($h['cari_kodu'].' '.$h['cari_adi']) : '',
+            $h['aciklama']??'',
+            $h['giris']>0 ? paraGoster($h['giris']) : '',
+            $h['cikis']>0 ? paraGoster($h['cikis']) : '',
+            paraGoster($h['bakiye']),
+        ];
+    }
+    exportExcel('Banka Hareketleri — '.($banka['banka_adi']??''), $bas, $veri, 'banka_'.date('Y-m-d'));
+    exit;
+}
+
+include "../header.php";
+?>
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8"><title>Banka Hareketleri</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        *{box-sizing:border-box;margin:0;padding:0;}
+        body{font-family:Helvetica,Arial,sans-serif;background:#fdf8f4;padding:16px;}
+        :root{--bordo:#7f1d1d;--krem2:#f5ece3;--border:#e7d5c8;--text:#1c1917;--text2:#78716c;}
+        .baslik{background:var(--bordo);color:#fef3c7;padding:10px 18px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;}
+        .alan label{font-size:10px;font-weight:800;color:var(--bordo);text-transform:uppercase;letter-spacing:1px;display:block;margin-bottom:3px;}
+        .alan input,.alan select{padding:7px 10px;border:1.5px solid var(--border);border-radius:7px;font-size:12px;font-family:Helvetica,Arial,sans-serif;background:#fff;color:var(--text);}
+        .alan input:focus,.alan select:focus{border-color:var(--bordo);outline:none;}
+        .btn{padding:7px 14px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer;border:none;font-family:Helvetica,Arial,sans-serif;text-decoration:none;display:inline-flex;align-items:center;gap:4px;}
+        .btn-bordo{background:var(--bordo);color:#fef3c7;}
+        .btn-gri{background:var(--krem2);color:var(--text2);border:1px solid var(--border);}
+        .btn-excel{background:#14532d;color:#f0fdf4;}
+        .btn-print{background:#1d4ed8;color:#eff6ff;}
+        .filtre{background:#fff;border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:12px;}
+        .ozet-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px;}
+        .ok{background:#fff;border:1px solid var(--border);border-radius:9px;padding:10px 14px;border-top:3px solid var(--border);}
+        .ok-lbl{font-size:10px;font-weight:800;color:var(--text2);text-transform:uppercase;letter-spacing:1px;}
+        .ok-val{font-size:18px;font-weight:800;margin-top:4px;}
+        .tablo-wrap{background:#fff;border:1px solid var(--border);border-radius:10px;overflow:hidden;}
+        .tablo-head{background:var(--krem2);padding:10px 14px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);}
+        table{width:100%;border-collapse:collapse;min-width:800px;font-size:12px;}
+        th{font-size:10px;font-weight:800;color:var(--bordo);text-transform:uppercase;padding:8px 10px;background:var(--krem2);border-bottom:2px solid var(--border);white-space:nowrap;text-align:left;}
+        td{padding:7px 10px;border-bottom:1px solid var(--krem2);vertical-align:middle;white-space:nowrap;}
+        tr:hover td{background:#fffbf5;}
+        .devir td{background:#f0fdf4;font-weight:700;font-style:italic;border-bottom:2px solid var(--border);}
+        .toplam td{background:var(--krem2);font-weight:800;border-top:2px solid var(--border);}
+        .giris-val{color:#15803d;font-weight:700;text-align:right;}
+        .cikis-val{color:#dc2626;font-weight:700;text-align:right;}
+        .bak-pos{color:#15803d;font-weight:700;text-align:right;}
+        .bak-neg{color:#dc2626;font-weight:700;text-align:right;}
+        .bak-sifir{color:var(--text2);text-align:right;}
+        .badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:4px;}
+        .b-tah{background:#dcfce7;color:#14532d;} .b-ted{background:#fee2e2;color:#991b1b;} .b-vir{background:#e0f2fe;color:#0369a1;} .b-eft{background:#fef3c7;color:#92400e;} .b-hav{background:#ede9fe;color:#5b21b6;} .b-gdr{background:#fce7f3;color:#9d174d;}
+        /* Banka dropdown */
+        .banka-wrap{position:relative;}
+        .banka-dd{display:none;position:absolute;top:100%;left:0;min-width:280px;background:#fff;border:1.5px solid var(--bordo);border-radius:0 0 8px 8px;z-index:999;max-height:220px;overflow-y:auto;box-shadow:0 4px 12px rgba(127,29,29,0.15);}
+        .banka-satir{display:flex;gap:8px;padding:7px 12px;cursor:pointer;border-bottom:1px solid var(--krem2);align-items:center;}
+        .banka-satir:hover{background:var(--krem2);}
+        /* Cari dropdown */
+        .cari-wrap{position:relative;}
+        .cari-dd{display:none;position:absolute;top:100%;left:0;min-width:260px;background:#fff;border:1.5px solid var(--bordo);border-radius:0 0 8px 8px;z-index:999;max-height:200px;overflow-y:auto;box-shadow:0 4px 12px rgba(127,29,29,0.15);}
+        .cari-satir{display:flex;gap:8px;padding:7px 12px;cursor:pointer;border-bottom:1px solid var(--krem2);align-items:center;}
+        .cari-satir:hover{background:var(--krem2);}
+        @media print {
+            .no-print{display:none !important;}
+            body{background:#fff;padding:0;}
+            .baslik{background:#7f1d1d !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;border-radius:0;margin:0 0 8px;}
+            .filtre{display:none !important;}
+            table{font-size:10px;min-width:unset;}
+            th{background:#f5ece3 !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;padding:5px 7px;}
+            td{padding:4px 7px;}
+            .devir td,.toplam td{background:#f5ece3 !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+            @page{size:A4 landscape;margin:8mm;}
+        }
+    </style>
+</head>
+<body>
+
+<div class="baslik">
+    <div>
+        <div style="font-size:9px;opacity:0.5;letter-spacing:2px;text-transform:uppercase;margin-bottom:1px;">Zumeris</div>
+        <h2 style="font-size:14px;font-weight:800;">Banka Hareketleri</h2>
+        <?php if($banka): ?>
+        <div style="font-size:11px;opacity:0.7;margin-top:2px;"><?= htmlspecialchars($banka['banka_kodu'].' — '.$banka['banka_adi']) ?></div>
+        <?php endif; ?>
+    </div>
+    <div style="font-size:11px;opacity:0.7;"><?= date('d.m.Y H:i') ?></div>
+</div>
+
+<!-- FİLTRELER -->
+<form method="get" class="no-print" id="form_banka">
+<div class="filtre">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+        <!-- Banka -->
+        <div class="alan banka-wrap" style="min-width:220px;">
+            <label>Banka <span style="color:#dc2626;">*</span></label>
+            <div style="display:flex;">
+                <input type="text" id="banka_ara_inp" placeholder="Banka seçin..."
+                    value="<?php if($banka) echo htmlspecialchars($banka['banka_kodu'].' — '.$banka['banka_adi']); ?>"
+                    oninput="bankaAra(this.value)" onfocus="bankaAra(this.value)" autocomplete="off"
+                    style="border-radius:7px 0 0 7px;flex:1;">
+                <button type="button" onclick="bankaTem()" style="background:var(--krem2);border:1.5px solid var(--border);border-left:none;border-radius:0 7px 7px 0;padding:0 10px;cursor:pointer;color:var(--text2);">✕</button>
+            </div>
+            <input type="hidden" name="banka_id" id="banka_id_inp" value="<?= $banka_id ?>">
+            <div id="banka_dd" class="banka-dd"></div>
+        </div>
+        <!-- Tarihler -->
+        <div class="alan">
+            <label>Başlangıç</label>
+            <input type="date" name="tarih_bas" value="<?= $tarih_bas ?>">
+        </div>
+        <div class="alan">
+            <label>Bitiş</label>
+            <input type="date" name="tarih_bit" value="<?= $tarih_bit ?>">
+        </div>
+        <!-- İşlem Tipi -->
+        <div class="alan">
+            <label>İşlem</label>
+            <select name="islem_tipi" style="min-width:120px;">
+                <option value="">Tümü</option>
+                <option value="TAH" <?= $islem_tipi==='TAH'?'selected':'' ?>>Tahsilat</option>
+                <option value="TED" <?= $islem_tipi==='TED'?'selected':'' ?>>Tediye</option>
+                <option value="VIR" <?= $islem_tipi==='VIR'?'selected':'' ?>>Virman</option>
+                <option value="EFT" <?= $islem_tipi==='EFT'?'selected':'' ?>>EFT</option>
+                <option value="HAV" <?= $islem_tipi==='HAV'?'selected':'' ?>>Havale</option>
+                <option value="GDR" <?= $islem_tipi==='GDR'?'selected':'' ?>>Gider</option>
+            </select>
+        </div>
+        <!-- Cari -->
+        <div class="alan cari-wrap" style="min-width:200px;">
+            <label>Cari</label>
+            <div style="display:flex;">
+                <input type="text" id="cari_ara_inp" placeholder="Tümü..."
+                    value="<?php
+                        if($cari_id){
+                            $s=$conn->prepare('SELECT cari_kodu,cari_adi FROM tb_cariler WHERE id=? AND firma_id=? LIMIT 1');
+                            $s->bind_param('ii',$cari_id,$FIRMA_ID);$s->execute();
+                            $cr=$s->get_result()->fetch_assoc();
+                            echo $cr ? htmlspecialchars($cr['cari_kodu'].' — '.$cr['cari_adi']) : '';
+                        }
+                    ?>"
+                    oninput="cariAra(this.value)" onfocus="cariAra(this.value)" autocomplete="off"
+                    style="border-radius:7px 0 0 7px;flex:1;">
+                <button type="button" onclick="cariTem()" style="background:var(--krem2);border:1.5px solid var(--border);border-left:none;border-radius:0 7px 7px 0;padding:0 10px;cursor:pointer;color:var(--text2);">✕</button>
+            </div>
+            <input type="hidden" name="cari_id" id="cari_id_inp" value="<?= $cari_id ?>">
+            <div id="cari_dd" class="cari-dd"></div>
+        </div>
+        <button type="submit" class="btn btn-bordo">🔍 Filtrele</button>
+        <a href="?banka_id=<?= $banka_id ?>" class="btn btn-gri">↺ Sıfırla</a>
+        <?php if($banka_id): ?>
+        <a href="?<?= http_build_query(array_merge($_GET,['export'=>1])) ?>" class="btn btn-excel">📥 Excel</a>
+        <button type="button" class="btn btn-print" onclick="window.print()">🖨️ Yazdır</button>
+        <?php endif; ?>
+    </div>
+</div>
+</form>
+
+<?php if($banka_id): ?>
+<!-- ÖZET KARTLAR -->
+<div class="ozet-bar">
+    <div class="ok" style="border-top-color:#15803d;">
+        <div class="ok-lbl">Toplam Giriş</div>
+        <div class="ok-val" style="color:#15803d;"><?= paraGoster($top_giris) ?></div>
+    </div>
+    <div class="ok" style="border-top-color:#dc2626;">
+        <div class="ok-lbl">Toplam Çıkış</div>
+        <div class="ok-val" style="color:#dc2626;"><?= paraGoster($top_cikis) ?></div>
+    </div>
+    <div class="ok" style="border-top-color:#7f1d1d;">
+        <div class="ok-lbl">Dönem Net</div>
+        <?php $net=$top_giris-$top_cikis; ?>
+        <div class="ok-val" style="color:<?= $net>=0?'#15803d':'#dc2626' ?>;"><?= paraGoster($net) ?></div>
+    </div>
+    <div class="ok" style="border-top-color:<?= $son_bakiye>=0?'#15803d':'#dc2626' ?>;">
+        <div class="ok-lbl">Son Bakiye</div>
+        <div class="ok-val" style="color:<?= $son_bakiye>=0?'#15803d':'#dc2626' ?>;">
+            <?= paraGoster(abs($son_bakiye)) ?>
+        </div>
+        <div style="font-size:10px;font-weight:700;color:var(--text2);margin-top:2px;">
+            <?= $son_bakiye>0?'Bakiye':($son_bakiye<0?'⚠️ Eksi Bakiye':'Sıfır') ?>
+        </div>
+    </div>
+</div>
+
+<!-- TABLO -->
+<div class="tablo-wrap">
+    <div class="tablo-head no-print">
+        <span style="font-size:11px;font-weight:800;color:var(--bordo);text-transform:uppercase;letter-spacing:1px;">Hareketler</span>
+        <span style="font-size:12px;color:var(--text2);font-weight:700;"><?= count($hareketler) ?> kayıt</span>
+    </div>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead><tr>
+            <th>Tarih</th>
+            <th>Evrak No</th>
+            <th>Fatura No</th>
+            <th>İşlem</th>
+            <th>İşlem Tipi</th>
+            <th>Cari</th>
+            <th>Açıklama</th>
+            <th>Gider Kodu</th>
+            <th style="text-align:right;">Giriş</th>
+            <th style="text-align:right;">Çıkış</th>
+            <th style="text-align:right;">Bakiye</th>
+        </tr></thead>
+        <tbody>
+        <!-- Devir -->
+        <?php if($devir != 0): ?>
+        <tr class="devir">
+            <td><?= date('d.m.Y',strtotime($tarih_bas)) ?></td>
+            <td colspan="8" style="color:#15803d;">Devir Bakiyesi</td>
+            <td class="giris-val"><?= $devir>0 ? paraGoster($devir) : '—' ?></td>
+            <td class="cikis-val"><?= $devir<0 ? paraGoster(abs($devir)) : '—' ?></td>
+            <td class="<?= $devir>=0?'bak-pos':'bak-neg' ?>"><?= paraGoster(abs($devir)) ?></td>
+        </tr>
+        <?php endif; ?>
+
+        <?php if(empty($hareketler)): ?>
+        <tr><td colspan="10" style="padding:24px;text-align:center;color:var(--text2);">
+            Bu dönemde hareket bulunamadı.
+        </td></tr>
+        <?php else: ?>
+        <?php foreach($hareketler as $h):
+            $bak = floatval($h['bakiye']);
+            $bak_cls = $bak>0?'bak-pos':($bak<0?'bak-neg':'bak-sifir');
+            $tip_cls = ['TAH'=>'b-tah','TED'=>'b-ted','VIR'=>'b-vir','EFT'=>'b-eft','HAV'=>'b-hav','GDR'=>'b-gdr'][$h['islem_tipi']]??'b-vir';
+        ?>
+        <tr>
+            <td><?= date('d.m.Y',strtotime($h['tarih'])) ?></td>
+            <td style="font-size:11px;color:var(--text2);"><?= htmlspecialchars($h['sistem_evrak_no']) ?></td>
+            <td style="font-weight:700;color:var(--bordo);"><?= $h['fatura_no'] ? htmlspecialchars($h['fatura_no']) : '—' ?></td>
+            <td><span class="badge <?= $tip_cls ?>"><?= $tip_ad[$h['islem_tipi']]??$h['islem_tipi'] ?></span></td>
+            <td style="font-size:11px;color:var(--text2);"><?= $h['islem_tip_adi'] ? htmlspecialchars($h['islem_tip_adi']) : '—' ?></td>
+            <td style="font-size:11px;">
+                <?php if($h['cari_adi']): ?>
+                <div style="font-weight:600;"><?= htmlspecialchars($h['cari_adi']) ?></div>
+                <div style="font-size:10px;color:var(--text2);"><?= htmlspecialchars($h['cari_kodu']) ?></div>
+                <?php else: ?>—<?php endif; ?>
+            </td>
+            <td style="color:var(--text2);font-size:11px;max-width:150px;overflow:hidden;text-overflow:ellipsis;"><?= $h['aciklama'] ? htmlspecialchars($h['aciklama']) : '' ?></td>
+            <?php if(!empty($h['ozel_kod'])): ?>
+            <td><span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:4px;font-size:10px;font-weight:700;"><?= htmlspecialchars($h['ozel_kod']) ?></span></td>
+            <?php else: ?>
+            <td style="color:var(--text2);">—</td>
+            <?php endif; ?>
+            <td class="giris-val"><?= floatval($h['giris'])>0 ? paraGoster($h['giris']) : '—' ?></td>
+            <td class="cikis-val"><?= floatval($h['cikis'])>0 ? paraGoster($h['cikis']) : '—' ?></td>
+            <td class="<?= $bak_cls ?>">
+                <?= paraGoster(abs($bak)) ?>
+                <span style="font-size:10px;"><?= $bak>0?' ▲':($bak<0?' ▼':'') ?></span>
+            </td>
+        </tr>
+        <?php endforeach; ?>
+        <!-- Toplam -->
+        <tr class="toplam">
+            <td colspan="8" style="text-align:right;">DÖNEM TOPLAMI</td>
+            <td class="giris-val"><?= paraGoster($top_giris) ?></td>
+            <td class="cikis-val"><?= paraGoster($top_cikis) ?></td>
+            <td class="<?= $son_bakiye>=0?'bak-pos':'bak-neg' ?>"><?= paraGoster(abs($son_bakiye)) ?></td>
+        </tr>
+        <?php endif; ?>
+        </tbody>
+    </table>
+    </div>
+</div>
+<?php else: ?>
+<div style="background:#fff;border:1px solid var(--border);border-radius:10px;padding:40px;text-align:center;color:var(--text2);">
+    <div style="font-size:32px;margin-bottom:8px;">🏦</div>
+    <div style="font-size:14px;font-weight:700;">Lütfen bir banka seçin</div>
+</div>
+<?php endif; ?>
+
+<script>
+let bankaTimer, bankaReqId=0, bankaTumListe=[];
+let cariTimer,  cariReqId=0,  cariTumListe=[];
+
+// Banka listesi yükle
+fetch('?ajax=banka_ara&q=').then(r=>r.json()).then(l=>{
+    bankaTumListe=l;
+    <?php if($banka_id): ?>
+    // Seçili banka varsa input dolu
+    <?php endif; ?>
+});
+
+// Cari listesi yükle
+fetch('?ajax=banka_ara&q=').then(()=>{}).catch(()=>{});
+
+function bankaAra(q){
+    clearTimeout(bankaTimer);
+    const dd=document.getElementById('banka_dd');
+    bankaTimer=setTimeout(()=>{
+        const rid=++bankaReqId;
+        fetch('?ajax=banka_ara&q='+encodeURIComponent(q)).then(r=>r.json()).then(liste=>{
+            if(rid!==bankaReqId)return;
+            dd.innerHTML=liste.length
+                ?liste.map(b=>`<div class="banka-satir" onclick="bankaSec(${b.id},'${esc(b.banka_kodu)}','${esc(b.banka_adi)}')">
+                    <span style="font-size:10px;font-weight:800;color:var(--bordo);min-width:65px;">${b.banka_kodu}</span>
+                    <span style="flex:1;font-size:13px;font-weight:600;">${b.banka_adi}</span>
+                    </div>`).join('')
+                :'<div style="padding:10px;font-size:12px;color:var(--text2);">Bulunamadı.</div>';
+            dd.style.display='block';
+        });
+    },250);
+}
+
+function bankaSec(id,kod,ad){
+    document.getElementById('banka_id_inp').value=id;
+    document.getElementById('banka_ara_inp').value=kod+' — '+ad;
+    document.getElementById('banka_dd').style.display='none';
+    document.forms['form_banka'].submit();
+}
+
+function bankaTem(){
+    document.getElementById('banka_id_inp').value='';
+    document.getElementById('banka_ara_inp').value='';
+    document.getElementById('banka_dd').style.display='none';
+}
+
+function cariAra(q){
+    clearTimeout(cariTimer);
+    const dd=document.getElementById('cari_dd');
+    cariTimer=setTimeout(()=>{
+        const rid=++cariReqId;
+        fetch('?ajax=cari_ara&q='+encodeURIComponent(q)).then(r=>r.json()).then(liste=>{
+            if(rid!==cariReqId)return;
+            dd.innerHTML=liste.length
+                ?liste.map(c=>`<div class="cari-satir" onclick="cariSec(${c.id},'${esc(c.cari_kodu)}','${esc(c.cari_adi)}')">
+                    <span style="font-size:10px;font-weight:800;color:var(--bordo);min-width:75px;">${c.cari_kodu}</span>
+                    <span style="flex:1;font-size:13px;">${c.cari_adi}</span>
+                    </div>`).join('')
+                :'<div style="padding:10px;font-size:12px;color:var(--text2);">Bulunamadı.</div>';
+            dd.style.display='block';
+        });
+    },250);
+}
+
+function cariSec(id,kod,ad){
+    document.getElementById('cari_id_inp').value=id;
+    document.getElementById('cari_ara_inp').value=kod+' — '+ad;
+    document.getElementById('cari_dd').style.display='none';
+}
+
+function cariTem(){
+    document.getElementById('cari_id_inp').value='';
+    document.getElementById('cari_ara_inp').value='';
+    document.getElementById('cari_dd').style.display='none';
+}
+
+document.addEventListener('click',e=>{
+    ['banka_dd','cari_dd'].forEach(id=>{
+        const wrap=document.getElementById(id)?.parentElement;
+        if(wrap&&!wrap.contains(e.target)) document.getElementById(id).style.display='none';
+    });
+});
+
+function esc(s){return String(s).replace(/'/g,"\\'");}
+</script>
+</body>
+</html>
